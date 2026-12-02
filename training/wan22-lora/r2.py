@@ -2,7 +2,7 @@
 environment: BUCKET_ENDPOINT_URL, BUCKET_NAME, BUCKET_ACCESS_KEY_ID, BUCKET_SECRET_ACCESS_KEY.
 
     r2.py put FILE KEY            r2.py get KEY FILE
-    r2.py put-dir RUN_ID DIR      (uploads DIR/** to runs/RUN_ID/, skipping optimizer states)
+    r2.py put-dir RUN_ID DIR      (uploads new/changed DIR/** to runs/RUN_ID/, skipping optimizer states)
     r2.py get-dir RUN_ID DIR      r2.py status RUN_ID STAGE [NOTE]      r2.py read-status RUN_ID
 """
 from __future__ import annotations
@@ -28,10 +28,18 @@ SKIP = (".pt", "optimizer")   # optimizer states are large and not needed after 
 
 
 def put_dir(run_id: str, d: str) -> None:
+    """Upload new or changed files only, so the pod can call it every few minutes during a run."""
     c = client()
     for p in sorted(Path(d).rglob("*")):
-        if p.is_file() and not any(s in p.name for s in SKIP):
-            c.upload_file(str(p), BUCKET, f"runs/{run_id}/{p.relative_to(d).as_posix()}")
+        if not p.is_file() or any(s in p.name for s in SKIP):
+            continue
+        key = f"runs/{run_id}/{p.relative_to(d).as_posix()}"
+        try:
+            if c.head_object(Bucket=BUCKET, Key=key)["ContentLength"] == p.stat().st_size:
+                continue
+        except Exception:   # not uploaded yet
+            pass
+        c.upload_file(str(p), BUCKET, key)
 
 
 def get_dir(run_id: str, d: str) -> None:

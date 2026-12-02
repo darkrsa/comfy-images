@@ -5,7 +5,7 @@
 
 1. uploads the dataset zip to R2 datasets/<run_id>.zip (credentials from the BUCKET_* env);
 2. creates a 24 GB pod (RTX 4090 -> RTX 3090 -> RTX A5000; never larger) running
-   ostris/aitoolkit:0.13.43 with pod_train.sh from comfy-images at --kit-ref; R2 credentials reach
+   ostris/aitoolkit:0.11.2 with pod_train.sh from comfy-images at --kit-ref; R2 credentials reach
    the pod only as RunPod secret references {{ RUNPOD_SECRET_r2_* }};
 3. records the pod ID in <out>/created.json before anything else, polls runs/<run_id>/status.json;
 4. stops when the stage is done/failed, the estimate (uptime x costPerHr) would pass --max-usd,
@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -26,7 +27,8 @@ import uuid
 from pathlib import Path
 
 GQL = "https://api.runpod.io/graphql"
-IMAGE = "ostris/aitoolkit:0.13.43@sha256:ba3327cebd5aa9ad3f539c52a1c4fa30831d3365d12844deda9c9a14f61411c6"
+# 0.11.2 (CUDA 12.8): 0.13.43 caches text embeddings in batches of 16 and runs out of VRAM on 24 GB
+IMAGE = "ostris/aitoolkit:0.11.2@sha256:54d950ed4b6ca049e3c185a0749199289704b74d6c4b090e0a820dddfae8e063"
 GPUS = ("NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 3090", "NVIDIA RTX A5000")   # 24 GB only
 SECRETS = {"BUCKET_ENDPOINT_URL": "r2_endpoint_url", "BUCKET_NAME": "r2_bucket",
            "BUCKET_ACCESS_KEY_ID": "r2_access_key_id", "BUCKET_SECRET_ACCESS_KEY": "r2_secret_access_key"}
@@ -56,30 +58,41 @@ def create_pod(run_id: str, args: argparse.Namespace) -> dict:
             {"RUN_ID": run_id, "KIT_REF": args.kit_ref, "STEPS": args.steps, "RANK": args.rank, "LR": args.lr,
               "ART_REPEATS": args.art_repeats, "RENDER_REPEATS": args.render_repeats}.items()]
     url = f"https://raw.githubusercontent.com/darkrsa/comfy-images/{args.kit_ref}/training/wan22-lora/pod_train.sh"
-    cmd = f"bash -c 'curl -fsSL {url} -o /pod_train.sh && bash /pod_train.sh; sleep infinity'"
+    r2url = url.rsplit("/", 1)[0] + "/r2.py"
+    # some RunPod hosts fail CUDA init ("CUDA unknown error"): retry 3x, else report and let the runner move on
+    pre = '( for t in 1 2 3; do python -c "import torch; torch.zeros(1).cuda()" 2>/pf.txt && exit 0; sleep 20; done; exit 1 )'
+    cmd = (f"bash -c 'curl -fsSL {url} -o /pod_train.sh && curl -fsSL {r2url} -o /r2.py && "
+           f"pip install -q --break-system-packages boto3; if {pre}; then bash /pod_train.sh; "
+           f"else python /r2.py status $RUN_ID failed \"gpu-preflight $(tail -n 2 /pf.txt)\"; fi; sleep infinity'")
     last = None
     for gpu in GPUS:
         q = """mutation($i: PodFindAndDeployOnDemandInput) { podFindAndDeployOnDemand(input: $i) {
                  id costPerHr machineId gpuCount } }"""
         i = {"cloudType": "ALL", "gpuCount": 1, "gpuTypeId": gpu, "name": f"zaffy-lora-{run_id}",
-             "imageName": IMAGE, "containerDiskInGb": 160, "volumeInGb": 0, "minMemoryInGb": 48,
+             "imageName": IMAGE, "containerDiskInGb": 120, "volumeInGb": 0, "minMemoryInGb": 64,
              "minVcpuCount": 8, "dockerArgs": cmd, "env": env, "ports": "",
-             "allowedCudaVersions": ["13.0"]}   # the image is CUDA 13.0 runtime: host driver must support it
+             "allowedCudaVersions": ["12.8", "12.9"]}   # CUDA 12.8 image. 2026-12-01: with 13.0 allowed 7 of 8 4090 pods failed CUDA init; 12.x + retries: 0 of 3
         try:
-            try:
-                pod = gql(q, {"i": i})["podFindAndDeployOnDemand"]
-            except RuntimeError as exc:   # field unknown to this API version: validation error, nothing created
-                if "allowedCudaVersions" not in str(exc):
-                    raise
-                print("warning: API has no allowedCudaVersions; host driver not filtered", flush=True)
-                i.pop("allowedCudaVersions")
-                pod = gql(q, {"i": i})["podFindAndDeployOnDemand"]
+            pod = gql(q, {"i": i})["podFindAndDeployOnDemand"]   # never drop the driver filter
             if pod and pod.get("id"):
                 return {**pod, "gpu": gpu}
         except RuntimeError as exc:   # no stock for this GPU: try the next one
             last = exc
             print(f"{gpu}: {exc}", flush=True)
     raise RuntimeError(f"no 24 GB pod available: {last}")
+
+
+def step_seconds(run_id: str, steps: int, out: Path) -> float | None:
+    """Seconds per training step from the tqdm line in the synced pod.log, once past step 60."""
+    log = out / "pod.log"
+    try:
+        r2("get", f"runs/{run_id}/pod.log", str(log))
+        last = [m for m in re.findall(rf"(\d+)/{steps} \[[^\]]*?([\d.]+)s/it", log.read_text(errors="ignore"))]
+    except Exception:   # log not synced yet
+        return None
+    if not last or int(last[-1][0]) < 60:
+        return None
+    return float(last[-1][1])
 
 
 def teardown(state_file: Path) -> None:
@@ -101,6 +114,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--steps", type=int, default=2000); ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--art-repeats", type=int, default=2); ap.add_argument("--render-repeats", type=int, default=1)
     ap.add_argument("--lr", default="1e-4"); ap.add_argument("--teardown", metavar="CREATED_JSON")
+    ap.add_argument("--max-sec-per-step", type=float, default=5.0,
+                    help="fail the run (and free the pod) if training is slower than this after 60 steps")
     args = ap.parse_args(argv)
     if args.teardown:
         teardown(Path(args.teardown)); return 0
@@ -113,14 +128,22 @@ def main(argv: list[str] | None = None) -> int:
     try:
         state["pod"] = create_pod(run_id, args)
         state_file.write_text(json.dumps(state, indent=2))
-        rate = float(state["pod"]["costPerHr"]); t0 = time.time(); stage = ""
-        print(f"run {run_id}: pod {state['pod']['id']} {state['pod']['gpu']} ${rate}/h, cap ${args.max_usd}", flush=True)
+        rate = float(state["pod"]["costPerHr"]); t0 = time.time(); stage = ""; speed_checked = False
+        print(f"run {run_id}: pod {state['pod']['id']} machine {state['pod'].get('machineId')} {state['pod']['gpu']} ${rate}/h, cap ${args.max_usd}", flush=True)
         while True:
             time.sleep(60)
             hours = (time.time() - t0) / 3600; est = hours * rate
             s = json.loads(r2("read-status", run_id) or "{}")
             if s.get("stage") != stage:
                 stage = s.get("stage", ""); print(f"{hours*60:5.0f} min  ${est:.2f}  stage={stage} {s.get('note','')}", flush=True)
+            if stage == "train" and not speed_checked:
+                sec = step_seconds(run_id, args.steps, out)
+                if sec is not None:
+                    speed_checked = True; print(f"speed {sec:.1f} s/step", flush=True)
+                    if sec > args.max_sec_per_step:
+                        r2("status", run_id, "failed", f"slow host {sec:.1f} s/step")
+                        print(f"slow host: {sec:.1f} s/step > {args.max_sec_per_step}", flush=True)
+                        rc = 1; break
             if stage in ("done", "failed"):
                 rc = 0 if stage == "done" else 1; break
             if est + rate / 60 > args.max_usd or hours > args.max_hours:

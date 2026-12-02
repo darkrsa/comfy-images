@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs inside a RunPod pod started by run_pod.py from the upstream trainer image
-# ostris/aitoolkit:0.13.43 (MIT; ai-toolkit commit 73c84b0 at /app/ai-toolkit).
+# ostris/aitoolkit:0.11.2 (MIT; ai-toolkit at /app/ai-toolkit).
 # Trains a Wan2.2 T2V-A14B character LoRA (high- and low-noise experts) on an image dataset
 # from R2, renders the end-of-training samples, and uploads everything to R2 runs/$RUN_ID/.
 # Stage changes go to runs/$RUN_ID/status.json, which run_pod.py polls. No RunPod key in here:
@@ -43,6 +43,8 @@ echo "art: $(ls $D/images/*.txt | wc -l) captions; renders: $(ls $D/renders/*.tx
 
 # 2. train (both experts, switching every 10 steps) + end-of-training samples
 status train
+# checkpoints (every save_every steps) and pod.log reach R2 every 5 min, so a cap stop keeps them
+( while sleep 300; do python $K/r2.py put-dir "$RUN_ID" $O || true; done ) &
 python - "$K" "$D" <<'PY'
 import os, sys, copy, yaml
 k, d = sys.argv[1], sys.argv[2]
